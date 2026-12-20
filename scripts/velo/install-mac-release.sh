@@ -52,6 +52,36 @@ if [ ! -d "$EXTRACTED_APP" ]; then
   exit 1
 fi
 
+echo "==> Verifying macOS code signature..."
+codesign --verify --deep --strict -R '=identifier "com.markwai.velo"' "$EXTRACTED_APP"
+EXPECTED_TEAM_ID="${VELO_MAC_TEAM_ID:-VW6882WKB9}"
+CANONICAL_DEV_ID_REQ="identifier \"com.markwai.velo\" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] /* exists */ and certificate leaf[field.1.2.840.113635.100.6.1.13] /* exists */ and certificate leaf[subject.OU] = ${EXPECTED_TEAM_ID}"
+ANY_DEV_ID_REQ='identifier "com.markwai.velo" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] /* exists */ and certificate leaf[field.1.2.840.113635.100.6.1.13] /* exists */'
+if [ "${VELO_ALLOW_SIGNING_CHANGE:-0}" != "1" ]; then
+  # Cryptographically verify the candidate's actual certificate chain AND exact canonical DR.
+  if ! codesign --verify --deep --strict -R "=${CANONICAL_DEV_ID_REQ}" "$EXTRACTED_APP" >/dev/null 2>&1; then
+    echo "Refusing to install Velo.app: code signature does not match Developer ID Application for team ${EXPECTED_TEAM_ID}." >&2
+    echo "Set VELO_ALLOW_SIGNING_CHANGE=1 only if you intentionally want to override." >&2
+    exit 1
+  fi
+  CANDIDATE_DR="$(codesign -d -r - "$EXTRACTED_APP" 2>/dev/null | sed -En 's/^#?[[:space:]]*designated => //p' | head -n 1 || true)"
+  if [ "$CANDIDATE_DR" != "$CANONICAL_DEV_ID_REQ" ]; then
+    echo "Refusing to install Velo.app with non-canonical designated requirement: ${CANDIDATE_DR:-none}" >&2
+    echo "Set VELO_ALLOW_SIGNING_CHANGE=1 only if you intentionally want to override." >&2
+    exit 1
+  fi
+  if [ -d /Applications/Velo.app ] && codesign --verify -R "=${ANY_DEV_ID_REQ}" /Applications/Velo.app >/dev/null 2>&1; then
+    INSTALLED_DR="$(codesign -d -r - /Applications/Velo.app 2>/dev/null | sed -En 's/^#?[[:space:]]*designated => //p' | head -n 1 || true)"
+    if [ -n "$INSTALLED_DR" ] && [ "$CANDIDATE_DR" != "$INSTALLED_DR" ]; then
+      echo "Refusing to replace Developer ID /Applications/Velo.app with a differently signed bundle (would reset macOS permissions & Keychain access)." >&2
+      echo "  installed: $INSTALLED_DR" >&2
+      echo "  candidate: $CANDIDATE_DR" >&2
+      echo "Set VELO_ALLOW_SIGNING_CHANGE=1 only if you intentionally want to override." >&2
+      exit 1
+    fi
+  fi
+fi
+
 UPDATE_TMP_DIR="$TMP_DIR"
 SOURCE_APP="$EXTRACTED_APP"
 APP_PATH=/Applications/Velo.app
