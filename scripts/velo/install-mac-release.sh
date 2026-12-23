@@ -24,18 +24,48 @@ case "$ARCH" in
 esac
 
 ARCHIVE_NAME="Velo-macos-${ARCH}.tar.gz"
-if [ "$TAG" = "latest" ]; then
-  BASE_URL="https://github.com/${REPO}/releases/latest/download"
-else
-  BASE_URL="https://github.com/${REPO}/releases/download/${TAG}"
-fi
-
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
-echo "==> Downloading ${ARCHIVE_NAME} from ${REPO} (${TAG})..."
-curl -fsSL "${BASE_URL}/${ARCHIVE_NAME}" -o "${TMP_DIR}/${ARCHIVE_NAME}"
-curl -fsSL "${BASE_URL}/SHA256SUMS" -o "${TMP_DIR}/SHA256SUMS"
+# Prefer markwai.com/velo/releases unless the caller explicitly targeted another GitHub repo.
+USE_PRIMARY_FEED=1
+if [ -z "${VELO_RELEASE_FEED_URL:-}" ] && [ -n "${VELO_RELEASE_REPO:-}${MTALK_RELEASE_REPO:-}" ] && [ "$REPO" != "markwai/velo-releases" ]; then
+  USE_PRIMARY_FEED=0
+fi
+PRIMARY_FEED_URL="${VELO_RELEASE_FEED_URL:-https://markwai.com/velo/releases}"
+PRIMARY_FEED_URL="${PRIMARY_FEED_URL%/}"
+
+download_from_base() {
+  local base_url="$1"
+  local label="$2"
+  echo "==> Downloading ${ARCHIVE_NAME} from ${label}..."
+  curl -fsSL --connect-timeout 10 --speed-limit 10240 --speed-time 30 "${base_url}/${ARCHIVE_NAME}" -o "${TMP_DIR}/${ARCHIVE_NAME}" &&
+    curl -fsSL --connect-timeout 10 --max-time 30 "${base_url}/SHA256SUMS" -o "${TMP_DIR}/SHA256SUMS"
+}
+
+DOWNLOADED=0
+if [ "$USE_PRIMARY_FEED" = "1" ]; then
+  RESOLVED_TAG="$TAG"
+  if [ "$TAG" = "latest" ]; then
+    RESOLVED_TAG="$(curl -fsSL --connect-timeout 10 --max-time 30 "${PRIMARY_FEED_URL}/latest.json" 2>/dev/null | sed -n 's/.*"tag"[[:space:]]*:[[:space:]]*"\([A-Za-z0-9][A-Za-z0-9._-]*\)".*/\1/p' | head -n 1 || true)"
+  fi
+  if [ -n "$RESOLVED_TAG" ] && [ "$RESOLVED_TAG" != "latest" ]; then
+    if download_from_base "${PRIMARY_FEED_URL}/${RESOLVED_TAG}" "${PRIMARY_FEED_URL} (${RESOLVED_TAG})"; then
+      DOWNLOADED=1
+    else
+      echo "==> Primary release CDN unavailable for ${RESOLVED_TAG}; falling back to GitHub Releases..." >&2
+    fi
+  fi
+fi
+
+if [ "$DOWNLOADED" != "1" ]; then
+  if [ "$TAG" = "latest" ]; then
+    FALLBACK_BASE_URL="https://github.com/${REPO}/releases/latest/download"
+  else
+    FALLBACK_BASE_URL="https://github.com/${REPO}/releases/download/${TAG}"
+  fi
+  download_from_base "$FALLBACK_BASE_URL" "${REPO} (${TAG})"
+fi
 
 EXPECTED="$(grep " ${ARCHIVE_NAME}$" "${TMP_DIR}/SHA256SUMS" | awk '{print $1}')"
 ACTUAL="$(shasum -a 256 "${TMP_DIR}/${ARCHIVE_NAME}" | awk '{print $1}')"
