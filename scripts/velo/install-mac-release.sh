@@ -131,6 +131,17 @@ velo_configured_home() {
   [ -n "${T3CODE_HOME:-}" ] && [ -n "${HOME:-}" ] || return 0
   [ "$(velo_physical_path "$T3CODE_HOME")" = "$(velo_physical_path "${HOME:-}/.t3")" ] || printf '%s' "$T3CODE_HOME"
 }
+INSTALL_HOME_DIR="$(velo_configured_home)"
+if [ -z "$INSTALL_HOME_DIR" ]; then
+  INSTALL_HOME_DIR="$HOME/.velo"
+  if [ -e "$HOME/.mtalk" ] && [ ! -d "$HOME/.velo/userdata" ]; then INSTALL_HOME_DIR="$HOME/.mtalk"; fi
+fi
+if mkdir -p "$INSTALL_HOME_DIR/userdata/logs" 2>/dev/null; then
+  VELO_SWAP_LOG_FILE="$INSTALL_HOME_DIR/userdata/logs/velo-update.log"
+else
+  VELO_SWAP_LOG_FILE="/tmp/velo-update.log"
+fi
+(printf '\n[%s] === installing %s ===\n' "$(date '+%Y-%m-%d %H:%M:%S %Z')" "${TAG:-release}" >>"$VELO_SWAP_LOG_FILE" 2>/dev/null) || true
 # --- Velo app swap (from VeloUpdateService.ts APP_SWAP_SCRIPT; keep identical) ---
 WAS_RUNNING=0
 INSTALLED=0
@@ -171,6 +182,9 @@ mtalk_redirect_broken_stdio() {
 }
 mtalk_log() {
   log_line="[$(date '+%Y-%m-%d %H:%M:%S')] $*"
+  if [ -n "${VELO_SWAP_LOG_FILE:-}" ] && [ "$STDIO_REDIRECTED" -eq 0 ]; then
+    (printf '%s\n' "$log_line" >>"$VELO_SWAP_LOG_FILE" 2>/dev/null) || true
+  fi
   # Isolate printf in a subshell so a closed-PTY write failure never poisons the parent shell's stdio buffer.
   if ! (printf '%s\n' "$log_line" 2>/dev/null); then
     mtalk_redirect_broken_stdio
@@ -179,10 +193,27 @@ mtalk_log() {
 }
 mtalk_err() {
   log_line="[$(date '+%Y-%m-%d %H:%M:%S')] $*"
+  if [ -n "${VELO_SWAP_LOG_FILE:-}" ] && [ "$STDIO_REDIRECTED" -eq 0 ]; then
+    (printf '%s\n' "$log_line" >>"$VELO_SWAP_LOG_FILE" 2>/dev/null) || true
+  fi
   if ! (printf '%s\n' "$log_line" >&2 2>/dev/null); then
     mtalk_redirect_broken_stdio
     (printf '%s\n' "$log_line" >&2 2>/dev/null) || true
   fi
+}
+mtalk_is_descendant_of() {
+  ancestor="${1:-}"
+  [ -n "$ancestor" ] && [ "$ancestor" != 0 ] || return 1
+  walk_pid="$$"
+  depth=0
+  while [ -n "$walk_pid" ] && [ "$walk_pid" -gt 1 ] && [ "$depth" -lt 64 ]; do
+    if [ "$walk_pid" = "$ancestor" ]; then
+      return 0
+    fi
+    walk_pid="$(ps -o ppid= -p "$walk_pid" 2>/dev/null | tr -d '[:space:]')"
+    depth=$((depth + 1))
+  done
+  return 1
 }
 mtalk_gui_pid() {
   lsappinfo info -only pid -app "$1" 2>/dev/null | sed -n 's/.*pid[[:space:]]*=[[:space:]]*\([0-9][0-9]*\).*/\1/p' | head -n 1
@@ -238,6 +269,10 @@ mtalk_quit_pid() {
   direct_term="${2:-0}"
   if [ -z "$target_pid" ] || [ "$target_pid" = 0 ] || ! kill -0 "$target_pid" 2>/dev/null; then
     return 0
+  fi
+  if mtalk_is_descendant_of "$target_pid"; then
+    mtalk_err "Refusing to quit Velo (pid $target_pid) from inside its own process tree; quitting it would kill this updater before install and relaunch."
+    return 1
   fi
   WAS_RUNNING=1
   GUI_PID="$target_pid"
