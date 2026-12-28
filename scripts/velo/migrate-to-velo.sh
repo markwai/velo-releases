@@ -562,8 +562,8 @@ if [ "$VELO_NEEDS_INSTALL" -eq 1 ]; then
   case "$RELEASE" in
     "")
       release_json=$(curl -fsSL "https://api.github.com/repos/$REPO/releases?per_page=100" 2>/dev/null || true)
-      RELEASE=$(printf '%s\n' "$release_json" | grep -Eo '"tag_name"[[:space:]]*:[[:space:]]*"fleet-[^"]+"' | head -n 1 | sed -E 's/.*"(fleet-[^"]+)"/\1/' || true)
-      [ -n "$RELEASE" ] || fail "Could not find a fleet-* release for $REPO."
+      RELEASE=$(printf '%s\n' "$release_json" | grep -Eo '"tag_name"[[:space:]]*:[[:space:]]*"(v[0-9]+\.[0-9]+\.[0-9]+-[0-9]+|fleet-[^"]+)"' | head -n 1 | sed -E 's/.*"([^"]+)"/\1/' || true)
+      [ -n "$RELEASE" ] || fail "Could not find a Velo release for $REPO."
       ;;
   esac
   RELEASE_BASE=$(env_value RELEASE_BASE_URL)
