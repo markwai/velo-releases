@@ -112,8 +112,16 @@ if [ "${VELO_ALLOW_SIGNING_CHANGE:-0}" != "1" ]; then
   fi
 fi
 
-UPDATE_TMP_DIR="$TMP_DIR"
-SOURCE_APP="$EXTRACTED_APP"
+# The swap runs from a file, not from this shell: under `curl | sh` there is no script on disk to start
+# again, and inside Velo it has to run in a process that Velo quitting can't take along.
+cat >"$TMP_DIR/swap.sh" <<'VELO_SWAP_SCRIPT'
+set -euo pipefail
+# Until the swap below sets its own cleanup.
+SWAP_TMP_DIR="$1"
+trap 'rm -rf "$SWAP_TMP_DIR"' EXIT
+TAG="$2"
+UPDATE_TMP_DIR="$SWAP_TMP_DIR"
+SOURCE_APP="$SWAP_TMP_DIR/Velo.app"
 APP_PATH=/Applications/Velo.app
 REOPEN=always
 if [ "${VELO_RELAUNCH:-${MTALK_RELAUNCH:-1}}" != "1" ]; then REOPEN=never; fi
@@ -141,7 +149,44 @@ if mkdir -p "$INSTALL_HOME_DIR/userdata/logs" 2>/dev/null; then
 else
   VELO_SWAP_LOG_FILE="/tmp/velo-update.log"
 fi
-(printf '\n[%s] === installing %s ===\n' "$(date '+%Y-%m-%d %H:%M:%S %Z')" "${TAG:-release}" >>"$VELO_SWAP_LOG_FILE" 2>/dev/null) || true
+is_inside_velo_tree() {
+  velo_pids="$(
+    {
+      lsappinfo info -only pid -app com.markwai.velo 2>/dev/null | sed -n 's/.*pid[[:space:]]*=[[:space:]]*\([0-9][0-9]*\).*/\1/p' | head -n 1
+      launchctl list 2>/dev/null | awk '$1 ~ /^[1-9][0-9]*$/ && $3 ~ /^application\.com\.markwai\.velo\.[0-9]+\.[0-9]+/ { print $1 }'
+    } | sort -u
+  )"
+  [ -n "$velo_pids" ] || return 1
+  walk_pid="$$"
+  depth=0
+  while [ -n "$walk_pid" ] && [ "$walk_pid" -gt 1 ] && [ "$depth" -lt 64 ]; do
+    for vpid in $velo_pids; do
+      if [ "$walk_pid" = "$vpid" ]; then return 0; fi
+    done
+    walk_pid="$(ps -o ppid= -p "$walk_pid" 2>/dev/null | tr -d '[:space:]')"
+    depth=$((depth + 1))
+  done
+  return 1
+}
+if [ "${3:-}" = --detached ]; then
+  # Output already goes to the log; give the invoking shell a moment to flush and exit.
+  unset VELO_SWAP_LOG_FILE
+  sleep 0.8
+else
+  (printf '\n[%s] === installing %s ===\n' "$(date '+%Y-%m-%d %H:%M:%S %Z')" "${TAG:-release}" >>"$VELO_SWAP_LOG_FILE" 2>/dev/null) || true
+  if is_inside_velo_tree; then
+    # Fork, then a new session: macOS has no setsid command, and the swap's lock already needs perl.
+    perl -MPOSIX=setsid -e 'defined(my $pid = fork) or exit 1; exit 0 if $pid; setsid(); $SIG{HUP} = "IGNORE"; exec @ARGV or exit 1' \
+      /bin/bash "$0" "$1" "$2" --detached </dev/null >>"$VELO_SWAP_LOG_FILE" 2>&1 || {
+      echo "Couldn't start the app swap. See $VELO_SWAP_LOG_FILE" >&2
+      exit 1
+    }
+    trap - EXIT
+    echo "==> Running inside Velo; detached the app swap so it survives Velo quitting."
+    echo "==> Follow progress in: $VELO_SWAP_LOG_FILE"
+    exit 0
+  fi
+fi
 # --- Velo app swap (from VeloUpdateService.ts APP_SWAP_SCRIPT; keep identical) ---
 WAS_RUNNING=0
 INSTALLED=0
@@ -715,3 +760,7 @@ if [ "$REOPEN_FAILED" -ne 0 ]; then
 fi
 mtalk_log "==> Updated $APP_PATH."
 # --- end Velo app swap ---
+VELO_SWAP_SCRIPT
+# The swap owns TMP_DIR from here and removes it, possibly after this shell is gone.
+trap - EXIT
+exec /bin/bash "$TMP_DIR/swap.sh" "$TMP_DIR" "$TAG"
